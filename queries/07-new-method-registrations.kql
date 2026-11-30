@@ -1,0 +1,118 @@
+// Title: New authentication method registrations
+// Platform: Microsoft Sentinel / Log Analytics
+// Phase: 2 - Migrate
+// Tags: entra-id, sms, voice, retirement, registration, authenticator, passkey, whfb
+// Description: Users who registered an authentication method in the last
+//   LookbackDays, one row per user, with the latest registration time per
+//   method. Use it to find users who have meanwhile registered Microsoft
+//   Authenticator or a passkey and can leave the SMS and voice exception
+//   group (HasPortableStrongMethod).
+// Data sources: AuditLogs
+// Parameters: LookbackDays, OnlyStrongMethods
+// Notes: The audit log records the registration event, not whether the method
+//   still exists or is allowed by the authentication methods policy. Confirm
+//   current registration (Microsoft Graph or the Entra admin center) before
+//   removing anyone from a group. Methods registered before the window are
+//   not listed, and neither are users who only deleted a method.
+//
+//   Windows Hello for Business and macOS platform credentials work only on
+//   the device they were created on, so they do not set
+//   HasPortableStrongMethod: a user with only these would lose MFA on the
+//   phone and other computers.
+//
+//   The audit log does not tell a passkey in Microsoft Authenticator from a
+//   security key or a passkey in another provider: Passkey covers all of
+//   them. If only Microsoft Authenticator on the phone qualifies, check the
+//   passkey's AAGUID (Microsoft Graph fido2AuthenticationMethod) first.
+//
+//   Method names come from free text (ResultReason) and from the activity
+//   names of device-bound credentials. A non-empty UnclassifiedDetails means
+//   the lists below need extending. To see what the tenant records, run:
+//     AuditLogs
+//     | where TimeGenerated > ago(30d)
+//     | where LoggedByService == "Authentication Methods"
+//         or OperationName has_any ("Windows Hello for Business", "Passkey",
+//            "passwordless phone sign-in", "platform credential")
+//     | summarize count() by LoggedByService, OperationName, ResultReason
+//
+//   A 90-day window needs at least 90 days of AuditLogs retention in the
+//   workspace; check with AuditLogs | summarize min(TimeGenerated).
+
+let LookbackDays = 90d;
+// true = only users with a new Microsoft Authenticator or passkey.
+let OnlyStrongMethods = false;
+// Device-bound credentials have their own activity names.
+let DeviceBoundActivities = dynamic([
+    "Add Windows Hello for Business credential",
+    "Add Passkey (device-bound)",
+    "Add passwordless phone sign-in credential",
+    "Add platform credential"
+]);
+let SecurityInfoActivities = dynamic([
+    "User registered security info",
+    "Admin registered security info"
+]);
+AuditLogs
+| where TimeGenerated > ago(LookbackDays)
+| where Result =~ "success"
+| where OperationName in~ (SecurityInfoActivities) or OperationName in~ (DeviceBoundActivities)
+| extend Detail = trim(@"\s+", tostring(ResultReason))
+// The account the method belongs to: the User target, otherwise the user who
+// acted (device-bound credentials are registered by the user themselves).
+| extend TargetIsUser = tostring(TargetResources[0].type) =~ "User"
+| extend TargetUserId = iff(TargetIsUser, tostring(TargetResources[0].id), "")
+| extend TargetUpn = iff(TargetIsUser, tostring(TargetResources[0].userPrincipalName), "")
+| extend InitiatorId = tostring(InitiatedBy.user.id)
+| extend InitiatorUpn = tostring(InitiatedBy.user.userPrincipalName)
+| extend UserId = iff(isnotempty(TargetUserId), TargetUserId, InitiatorId)
+| extend UserPrincipalName = iff(isnotempty(TargetUpn), TargetUpn, InitiatorUpn)
+| where isnotempty(UserId)
+| extend Method = case(
+    OperationName =~ "Add Windows Hello for Business credential", "WindowsHelloForBusiness",
+    OperationName =~ "Add Passkey (device-bound)", "Passkey",
+    OperationName =~ "Add passwordless phone sign-in credential", "MicrosoftAuthenticator",
+    OperationName =~ "Add platform credential", "MacOsPlatformCredential",
+    Detail has_any ("passkey", "fido"), "Passkey",
+    Detail has "Authenticator", "MicrosoftAuthenticator",
+    Detail has "Windows Hello", "WindowsHelloForBusiness",
+    Detail has_any ("Mobile Phone", "Alternate Mobile", "Office Phone", "Phone"), "Phone",
+    Detail has "Email", "Email",
+    Detail has_any ("OATH", "Hardware token", "Software token"), "Oath",
+    Detail has "Temporary Access Pass", "TemporaryAccessPass",
+    // "registered all required security info" is a summary event without a method.
+    Detail has "all required security info", "Summary",
+    "Unclassified"
+    )
+| where Method != "Summary"
+| extend RegisteredByAdmin = OperationName =~ "Admin registered security info"
+// Classify every event first, then aggregate per user, then filter.
+| summarize
+    FirstRegistration = min(TimeGenerated),
+    LastRegistration = max(TimeGenerated),
+    MicrosoftAuthenticator = maxif(TimeGenerated, Method == "MicrosoftAuthenticator"),
+    Passkey = maxif(TimeGenerated, Method == "Passkey"),
+    WindowsHelloForBusiness = maxif(TimeGenerated, Method == "WindowsHelloForBusiness"),
+    MacOsPlatformCredential = maxif(TimeGenerated, Method == "MacOsPlatformCredential"),
+    Phone = maxif(TimeGenerated, Method == "Phone"),
+    Methods = make_set(Method, 20),
+    RegisteredByAdmins = make_set_if(InitiatorUpn, RegisteredByAdmin, 10),
+    UnclassifiedDetails = make_set_if(Detail, Method == "Unclassified", 10),
+    UserPrincipalName = take_any(UserPrincipalName)
+    by UserId
+| extend HasPortableStrongMethod = isnotnull(MicrosoftAuthenticator) or isnotnull(Passkey)
+| where not(OnlyStrongMethods) or HasPortableStrongMethod
+| project
+    UserPrincipalName,
+    HasPortableStrongMethod,
+    MicrosoftAuthenticator,
+    Passkey,
+    WindowsHelloForBusiness,
+    MacOsPlatformCredential,
+    Phone,
+    Methods,
+    FirstRegistration,
+    LastRegistration,
+    RegisteredByAdmins,
+    UnclassifiedDetails,
+    UserId
+| order by LastRegistration desc
